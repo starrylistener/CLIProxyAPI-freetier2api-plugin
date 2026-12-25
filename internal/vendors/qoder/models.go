@@ -7,9 +7,14 @@ package qoder
 // 并不存在的目录。拉不到就返回空清单，由控制台提示「刷新模型」。
 
 import (
+	"context"
+	"net/http"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
+	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/logger"
 )
 
@@ -87,4 +92,81 @@ func canonicalModelID(displayName, key string) string {
 		slug = strings.ToLower(strings.TrimSpace(key))
 	}
 	return slug
+}
+
+// 可选强度和是否允许关闭思考都由账号当前的模型目录决定。
+// is_reasoning 不能用来推断具体档位。
+var effortNames = []string{"low", "medium", "high", "xhigh", "max"}
+
+func thinkingLevels(raw map[string]any) []string {
+	cfg, _ := raw["thinking_config"].(map[string]any)
+	on, _ := cfg["enabled"].(map[string]any)
+	efforts, _ := on["efforts"].(map[string]any)
+	var levels []string
+	for _, level := range effortNames {
+		if thinkingOptionAvailable(efforts[level]) {
+			levels = append(levels, level)
+		}
+	}
+	if thinkingOptionAvailable(cfg["disabled"]) {
+		levels = append(levels, "none")
+	}
+	return levels
+}
+
+func thinkingOptionAvailable(value any) bool {
+	switch v := value.(type) {
+	case map[string]any:
+		return v != nil
+	case bool:
+		return v
+	default:
+		return false
+	}
+}
+
+// 目录保存在当前凭证的 Bridge 内。同一区域下的两个企业实例即使模型
+// 显示名相同，实际的模型键和支持档位仍可能不同。
+type effortDirectory struct {
+	snapshot atomic.Pointer[map[string]Model]
+}
+
+func (dir *effortDirectory) replace(models []Model) {
+	byName := make(map[string]Model, len(models)*2)
+	for _, m := range models {
+		if !m.Enable || m.Key == "" {
+			continue
+		}
+		slug := canonicalModelID(m.DisplayName, m.Key)
+		if _, exists := byName[slug]; exists {
+			continue
+		}
+		m.Efforts = slices.Clone(m.Efforts)
+		byName[slug] = m
+		if key := strings.ToLower(m.Key); byName[key].Key == "" {
+			byName[key] = m
+		}
+	}
+	dir.snapshot.Store(&byName)
+}
+
+func (b *Bridge) effortModel(ctx context.Context, name, effort string) (Model, error) {
+	models := b.efforts.snapshot.Load()
+	if models == nil {
+		if _, err := b.ListAvailableModels(ctx); err != nil {
+			return Model{}, err
+		}
+		models = b.efforts.snapshot.Load()
+	}
+	name = strings.ToLower(strings.TrimSpace(name))
+	if b.region == RegionCN {
+		name = strings.TrimPrefix(name, "qodercn-")
+	} else if b.region == RegionGlobal {
+		name = strings.TrimPrefix(name, "qoderglobal-")
+	}
+	model := (*models)[name]
+	if !slices.Contains(model.Efforts, effort) {
+		return Model{}, core.NewPluginError("invalid_request", "reasoning_effort is not available for this Qoder model", http.StatusBadRequest)
+	}
+	return model, nil
 }

@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,7 @@ func RunChatCompletions(b *Bridge, payload []byte, w io.Writer) error {
 	var content strings.Builder
 	var toolCallBuf []interface{}
 	var inputTokens, outputTokens int
-	errCall := b.CallQoder(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
+	errCall := b.CallQoderWithOpts(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools, CallOpts{Effort: req.Effort}, func(d Delta) {
 		if d.InputTokens > 0 || d.OutputTokens > 0 {
 			inputTokens, outputTokens = d.InputTokens, d.OutputTokens
 		}
@@ -98,6 +99,10 @@ func RunChatCompletions(b *Bridge, payload []byte, w io.Writer) error {
 			"total_tokens":      inputTokens + outputTokens,
 		},
 	}
+	if req.Effort != "" {
+		// Confirm only what was forwarded. Never include private reasoning.
+		response["qoder_reasoning_effort"] = req.Effort
+	}
 	encoded, errMarshal := json.Marshal(response)
 	if errMarshal != nil {
 		return fmt.Errorf("encode chat response: %w", errMarshal)
@@ -127,7 +132,7 @@ func StreamChatCompletions(ctx context.Context, b *Bridge, payload []byte, emit 
 	// emitErr 记下客户端侧写失败：SSE 一旦写不出去（浏览器断开、上游连接
 	// 被掐），继续生成只会白烧额度，必须停下来并把错误交给调用方。
 	var emitErr error
-	errCall := b.CallQoder(ctx, InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
+	errCall := b.CallQoderWithOpts(ctx, InferAgent(req.Model), messages, req.Model, req.Tools, CallOpts{Effort: req.Effort}, func(d Delta) {
 		if emitErr != nil {
 			return
 		}
@@ -175,6 +180,9 @@ func StreamChatCompletions(ctx context.Context, b *Bridge, payload []byte, emit 
 		finishReason = "tool_calls"
 	}
 	done := MakeChatChunk(reqID, created, req.Model)
+	if req.Effort != "" {
+		done["qoder_reasoning_effort"] = req.Effort
+	}
 	choices, _ := done["choices"].([]interface{})
 	if len(choices) > 0 {
 		entry, _ := choices[0].(map[string]interface{})
@@ -293,11 +301,31 @@ func cloneToolCall(src map[string]interface{}) map[string]interface{} {
 // chatRequest 是一次对话请求的关键字段。
 type chatRequest struct {
 	Model     string
+	Effort    string
 	Stream    bool
 	Messages  []interface{}
 	Tools     interface{}
 	ToolsUsed bool
 	Prompt    string
+}
+
+func requestedEffort(raw map[string]any) (string, error) {
+	value := raw["reasoning_effort"]
+	if value == nil {
+		if thinking, ok := raw["thinking"].(map[string]any); ok && thinking["type"] == "disabled" {
+			return "none", nil
+		}
+		return "", nil
+	}
+	effort, ok := value.(string)
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if ok && (effort == "auto" || effort == "default") {
+		return "", nil
+	}
+	if !ok || (effort != "none" && !slices.Contains(effortNames, effort)) {
+		return "", core.NewPluginError("invalid_request", "invalid Qoder reasoning_effort", http.StatusBadRequest)
+	}
+	return effort, nil
 }
 
 // decodeChatRequest 解析请求体。
@@ -309,7 +337,12 @@ func decodeChatRequest(payload []byte) (chatRequest, error) {
 	messages, _ := raw["messages"].([]interface{})
 	tools := raw["tools"]
 	stream, _ := raw["stream"].(bool)
+	effort, err := requestedEffort(raw)
+	if err != nil {
+		return chatRequest{}, err
+	}
 	return chatRequest{
+		Effort:    effort,
 		Model:     StrValDefault(raw, "model", "auto"),
 		Stream:    stream,
 		Messages:  messages,
@@ -324,7 +357,7 @@ func BuildQoderMessages(templateMsgs []interface{}, incoming []interface{}, prom
 
 	hasIncomingSystem := false
 	for _, m := range incoming {
-		if mm, ok := m.(map[string]interface{}); ok && mm["role"] == "system" {
+		if mm, ok := m.(map[string]interface{}); ok && (mm["role"] == "system" || mm["role"] == "developer") {
 			hasIncomingSystem = true
 			break
 		}
@@ -389,6 +422,10 @@ func BuildQoderMessages(templateMsgs []interface{}, incoming []interface{}, prom
 
 func ConvertIncomingMessage(msg map[string]interface{}, toolsEnabled bool) map[string]interface{} {
 	role, _ := msg["role"].(string)
+	// Qoder 不接受 developer 角色；按原消息位置转为 system，保留调用方指令。
+	if role == "developer" {
+		role = "system"
+	}
 	content := msg["content"]
 
 	// Handle Claude Messages API content blocks (array of typed blocks)
@@ -1404,7 +1441,7 @@ func CredentialFingerprint(cred *Credential) string {
 	if cred == nil {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(cred.Token + "|" + cred.RefreshToken + "|" + string(cred.Region)))
+	sum := sha256.Sum256([]byte(cred.Token + "|" + cred.RefreshToken + "|" + string(cred.Region) + "|" + cred.VPCEndpoint))
 	return hex.EncodeToString(sum[:16])
 }
 
@@ -1444,8 +1481,11 @@ func ResolveOAuthUserID(userInfo map[string]interface{}) string {
 	return StrVal(userInfo, "uid")
 }
 
-func FetchUserInfoWithToken(ctx context.Context, token string, region Region) (map[string]interface{}, error) {
-	ep := GetEndpoints(region)
+func FetchUserInfoWithToken(ctx context.Context, token string, region Region, vpcEndpoint ...string) (map[string]interface{}, error) {
+	ep, errEndpoints := resolveEndpoints(region, firstVPCEndpoint(vpcEndpoint))
+	if errEndpoints != nil {
+		return nil, errEndpoints
+	}
 	req, err := http.NewRequestWithContext(ctx, "GET", ep.UserinfoBase, nil)
 	if err != nil {
 		return nil, err
@@ -1474,24 +1514,27 @@ type Bridge struct {
 	sess         *SessionContext
 	client       *BearerClient
 	region       Region
+	endpoints    *Endpoints
 	templateBase map[string]interface{}
 	// models 是所属 adapter 实例的模型索引：把对外 slug 还原成上游 key。
 	// 为 nil 时（仅测试可构造）退回内置映射表。
-	models *modelIndex
+	models  *modelIndex
+	efforts effortDirectory
 	// chatStreamURL 测试注入用：非空时覆盖 region 对应的上游 chat 流地址
 	chatStreamURL string
 }
 
 // Model 是返回给前端的精简模型条目（仅保留下拉选择必要字段）
 type Model struct {
-	Key             string `json:"key"`
-	DisplayName     string `json:"display_name"`
-	Enable          bool   `json:"enable"`
-	IsDefault       bool   `json:"is_default"`
-	IsReasoning     bool   `json:"is_reasoning,omitempty"`
-	ContextWindow   int    `json:"context_window,omitempty"`
-	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
-	MaxInputTokens  int    `json:"max_input_tokens,omitempty"`
+	Efforts         []string `json:"efforts,omitempty"`
+	Key             string   `json:"key"`
+	DisplayName     string   `json:"display_name"`
+	Enable          bool     `json:"enable"`
+	IsDefault       bool     `json:"is_default"`
+	IsReasoning     bool     `json:"is_reasoning,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	MaxInputTokens  int      `json:"max_input_tokens,omitempty"`
 	// PriceFactor 是上游计费倍率；用指针区分「没给」与「显式 0」（限免）。
 	PriceFactor *float64 `json:"price_factor,omitempty"`
 }
@@ -1503,7 +1546,11 @@ type Model struct {
 //
 // models 是所属 adapter 实例的模型索引，用于出站时把对外 slug 还原成上游 key；
 // 传 nil 时 Bridge 退回内置映射表（尚无索引的测试场景）。
-func NewBridge(ctx context.Context, pat string, region Region, templateBase map[string]interface{}, models *modelIndex) (*Bridge, error) {
+func NewBridge(ctx context.Context, pat string, region Region, templateBase map[string]interface{}, models *modelIndex, vpcEndpoint ...string) (*Bridge, error) {
+	endpoints, errEndpoints := resolveEndpoints(region, firstVPCEndpoint(vpcEndpoint))
+	if errEndpoints != nil {
+		return nil, errEndpoints
+	}
 	// 注意：不要在这里打印凭证（哪怕是前缀）。插件日志会进入 CPA 进程日志，
 	// 账号标识只允许出现在成功建立会话后的非敏感字段里。
 	var identity AuthIdentity
@@ -1511,7 +1558,7 @@ func NewBridge(ctx context.Context, pat string, region Region, templateBase map[
 
 	deviceToken, refreshToken := ParseOAuthSecret(pat)
 	if strings.HasPrefix(deviceToken, "dt-") {
-		userInfo, err := FetchUserInfoWithToken(ctx, deviceToken, region)
+		userInfo, err := FetchUserInfoWithToken(ctx, deviceToken, region, vpcEndpoint...)
 		if err != nil {
 			return nil, fmt.Errorf("fetch user info: %w", err)
 		}
@@ -1531,7 +1578,7 @@ func NewBridge(ctx context.Context, pat string, region Region, templateBase map[
 		// jobToken 交换发生在拿到 uid 之前：机器头用凭证种子稳定派生
 		// （hub 的交换请求不带机器头，此处保留 QCCG 原有行为但消除随机漂移）
 		seed := FingerprintSeed("", pat)
-		jt, err := ExchangeJobToken(ctx, pat, DeriveMachineID(seed), DeriveMachineToken(seed), DeriveMachineType(seed), GetEndpoints(region).JobTokenURL)
+		jt, err := ExchangeJobToken(ctx, pat, DeriveMachineID(seed), DeriveMachineToken(seed), DeriveMachineType(seed), endpoints.JobTokenURL)
 		if err != nil {
 			return nil, fmt.Errorf("exchangeJobToken: %w", err)
 		}
@@ -1564,6 +1611,7 @@ func NewBridge(ctx context.Context, pat string, region Region, templateBase map[
 		sess:         sess,
 		client:       client,
 		region:       region,
+		endpoints:    &endpoints,
 		templateBase: templateBase,
 		models:       models,
 	}, nil
@@ -1573,6 +1621,9 @@ func NewBridge(ctx context.Context, pat string, region Region, templateBase map[
 // 返回顶层 assistant 数组中 enable=true 的模型，按 is_default desc + display_name asc 排序。
 func (b *Bridge) ListAvailableModels(ctx context.Context) ([]Model, error) {
 	modelListURL := qoderModelListURL(b.region)
+	if b.endpoints != nil {
+		modelListURL = b.endpoints.ModelListURL
+	}
 	resp, err := b.client.callGet(ctx, modelListURL)
 	if err != nil {
 		return nil, err
@@ -1587,6 +1638,7 @@ func (b *Bridge) ListAvailableModels(ctx context.Context) ([]Model, error) {
 	if len(models) == 0 {
 		return nil, fmt.Errorf("%s -> empty model list, keys=%v", modelListURL, keys)
 	}
+	b.efforts.replace(models)
 	return models, nil
 }
 
@@ -1612,6 +1664,7 @@ func extractModels(rawList []interface{}) []Model {
 		}
 		enable, _ := m["enable"].(bool)
 		model := Model{
+			Efforts:        thinkingLevels(m),
 			Key:            StrVal(m, "key"),
 			DisplayName:    StrVal(m, "display_name"),
 			Enable:         enable,
@@ -1672,8 +1725,9 @@ func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 
 // CallOpts 控制单次 CallQoder 的可选行为。
 type CallOpts struct {
-	IsReasoning bool // 是否启用推理模式（对应上游 model_config.is_reasoning）
-	MaxTokens   int  // 客户端请求的 max_tokens，0 表示使用模板默认值
+	Effort      string // Omit parameters.reasoning_effort unless explicitly requested.
+	IsReasoning bool   // 是否启用推理模式（对应上游 model_config.is_reasoning）
+	MaxTokens   int    // 客户端请求的 max_tokens，0 表示使用模板默认值
 }
 
 func (b *Bridge) CallQoder(ctx context.Context, agent string, messages []interface{}, model string, tools interface{}, onDelta func(Delta)) error {
@@ -1715,7 +1769,16 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 	// 内部 model.key（dmodel）。上游对未知 key 会走兜底返回内容但不计 quota，
 	// 所以这一步失败即等于「请求成功、dashboard 无用量」。
 	originalModel := model
-	model = b.resolveModel(agent, model)
+	if opts.Effort != "" {
+		selected, err := b.effortModel(ctx, model, opts.Effort)
+		if err != nil {
+			return err
+		}
+		model = selected.Key
+		opts.IsReasoning = selected.IsReasoning
+	} else {
+		model = b.resolveModel(agent, model)
+	}
 	if model != originalModel {
 		logger.Debug("模型映射 %s/%s → %s", agent, originalModel, model)
 	}
@@ -1736,6 +1799,13 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 		}
 	}
 
+	if opts.Effort != "" {
+		parameters, ok := body["parameters"].(map[string]any)
+		if !ok || parameters == nil {
+			return fmt.Errorf("invalid Qoder parameters template")
+		}
+		parameters["reasoning_effort"] = opts.Effort
+	}
 	if opts.MaxTokens > 0 {
 		if params, ok := body["parameters"].(map[string]interface{}); ok {
 			params["max_tokens"] = opts.MaxTokens
@@ -1797,6 +1867,9 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 	}
 
 	qurl := qoderChatStreamURL(b.region)
+	if b.endpoints != nil {
+		qurl = b.endpoints.ChatStreamURL
+	}
 	if b.chatStreamURL != "" {
 		qurl = b.chatStreamURL
 	}
@@ -2314,6 +2387,77 @@ func GetEndpoints(region Region) Endpoints {
 		return endpointsCN
 	}
 	return endpointsGlobal
+}
+
+const vpcDomainSuffix = ".vpc.qoder.com.cn"
+
+// normalizeVPCEndpoint accepts the instance's HTTPS dashboard URL or hostname.
+// Store only a validated instance host so a malformed enterprise credential never
+// falls back to public hosts or sends credentials to an arbitrary URL.
+func normalizeVPCEndpoint(value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", nil
+	}
+	if !strings.Contains(value, "://") {
+		value = "https://" + value
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("企业专属域须为 https://实例名.vpc.qoder.com.cn，不含端口、路径或参数")
+	}
+	host := strings.ToLower(u.Host)
+	if !strings.HasSuffix(host, vpcDomainSuffix) {
+		return "", fmt.Errorf("企业专属域必须属于 vpc.qoder.com.cn")
+	}
+	instance := strings.TrimSuffix(host, vpcDomainSuffix)
+	if len(instance) == 0 || len(instance) > 55 || instance[0] == '-' || instance[len(instance)-1] == '-' ||
+		strings.HasSuffix(instance, "-openapi") || strings.HasSuffix(instance, "-gateway") {
+		return "", fmt.Errorf("请填写企业实例的登录域名，不能填写 OpenAPI 或网关地址")
+	}
+	for _, r := range instance {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-') {
+			return "", fmt.Errorf("企业实例名只能包含字母、数字和连字符")
+		}
+	}
+	return host, nil
+}
+
+func firstVPCEndpoint(values []string) string {
+	if len(values) > 0 {
+		return values[0]
+	}
+	return ""
+}
+
+// resolveEndpoints follows the official CN CLI's base/openapi/gateway mapping.
+func resolveEndpoints(region Region, vpcEndpoint string) (Endpoints, error) {
+	host, err := normalizeVPCEndpoint(vpcEndpoint)
+	if err != nil {
+		return Endpoints{}, err
+	}
+	if host == "" {
+		return GetEndpoints(region), nil
+	}
+	if region != RegionCN {
+		return Endpoints{}, fmt.Errorf("企业 VPC 登录仅支持 Qoder 国内版")
+	}
+	instance := strings.TrimSuffix(host, vpcDomainSuffix)
+	base := "https://" + host
+	openapi := "https://" + instance + "-openapi" + vpcDomainSuffix
+	gateway := "https://" + instance + "-gateway" + vpcDomainSuffix
+	return Endpoints{
+		DeviceLoginBase: base + "/device/selectAccounts",
+		PollEndpoint:    openapi + "/api/v1/deviceToken/poll",
+		UserinfoBase:    openapi + "/api/v1/userinfo",
+		PlanEndpoint:    openapi + "/api/v2/user/plan",
+		QuotaEndpoint:   openapi + "/api/v2/quota/usage",
+		ChatStreamURL:   gateway + "/algo/api/v2/service/pro/sse/agent_chat_generation?FetchKeys=llm_model_result&AgentId=agent_common&Encode=1",
+		ModelListURL:    gateway + "/algo/api/v2/model/list?Encode=1",
+		JobTokenURL:     gateway + "/algo/api/v3/user/jobToken?Encode=1",
+		SashBase:        openapi,
+	}, nil
 }
 
 // NormalizeRegion 将字符串归一化为合法 Region 值
