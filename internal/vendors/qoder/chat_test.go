@@ -71,10 +71,12 @@ func TestChatCompletionsDeveloperInstructions(t *testing.T) {
 		name        string
 		region      Region
 		vpcEndpoint string
+		effort      string
 	}{
-		{"cn", RegionCN, ""},
-		{"global", RegionGlobal, ""},
-		{"vpc", RegionCN, "instance.vpc.qoder.com.cn"},
+		{"cn", RegionCN, "", ""},
+		{"global", RegionGlobal, "", "high"},
+		{"vpc", RegionCN, "instance.vpc.qoder.com.cn", "low"},
+		{"vpc-off", RegionCN, "instance.vpc.qoder.com.cn", "none"},
 	} {
 		for _, stream := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/stream=%t", target.name, stream), func(t *testing.T) {
@@ -105,11 +107,18 @@ func TestChatCompletionsDeveloperInstructions(t *testing.T) {
 						if err != nil {
 							return nil, err
 						}
-						var requestBody struct{ Messages []map[string]interface{} }
+						var requestBody struct {
+							Messages    []map[string]interface{}
+							Parameters  map[string]any
+							ModelConfig map[string]any `json:"model_config"`
+						}
 						if err := json.Unmarshal(body, &requestBody); err != nil {
 							return nil, err
 						}
 						upstreamMessages = requestBody.Messages
+						if level, ok := requestBody.Parameters["reasoning_effort"]; (target.effort == "" && ok) || (target.effort != "" && (!ok || level != target.effort || requestBody.ModelConfig["key"] != "fixture-model")) {
+							return nil, fmt.Errorf("wrong upstream effort %v or model, want %q", level, target.effort)
+						}
 						for _, message := range upstreamMessages {
 							if message["role"] == "developer" {
 								return nil, fmt.Errorf("upstream 400: unsupported developer role")
@@ -137,7 +146,9 @@ func TestChatCompletionsDeveloperInstructions(t *testing.T) {
 					sess:      session,
 					client:    NewBearerClient(session),
 					templateBase: map[string]interface{}{
-						"messages": []interface{}{map[string]interface{}{"role": "system", "content": "template instructions"}},
+						"parameters":   map[string]any{"max_tokens": 1234},
+						"model_config": map[string]any{"key": "auto"},
+						"messages":     []interface{}{map[string]interface{}{"role": "system", "content": "template instructions"}},
 					},
 				}
 				payload := []byte(`{"model":"deepseek-flash","messages":[
@@ -150,6 +161,10 @@ func TestChatCompletionsDeveloperInstructions(t *testing.T) {
 					{"role":"latest_reminder","content":"reminder"},
 					{"role":"user","content":"continue"}
 				],"tools":[{"type":"function","function":{"name":"inspect","parameters":{"type":"object"}}}]}`)
+				bridge.efforts.replace([]Model{{Key: "fixture-model", DisplayName: "DeepSeek-Flash", Enable: true, Efforts: []string{"low", "high", "none"}}})
+				if target.effort != "" {
+					payload = []byte(fmt.Sprintf(`{"reasoning_effort":%q,`, target.effort) + string(payload[1:]))
+				}
 				var output strings.Builder
 				var err error
 				if stream {
@@ -165,6 +180,12 @@ func TestChatCompletionsDeveloperInstructions(t *testing.T) {
 				}
 				if !strings.Contains(output.String(), `"content":"OK"`) {
 					t.Fatalf("missing upstream reply: %s", output.String())
+				}
+				if target.effort != "" && !strings.Contains(output.String(), fmt.Sprintf(`"qoder_reasoning_effort":%q`, target.effort)) {
+					t.Fatal("missing confirmation of forwarded effort")
+				}
+				if _, ok := bridge.templateBase["parameters"].(map[string]any)["reasoning_effort"]; ok {
+					t.Fatal("request mutated shared template")
 				}
 				roles := make([]string, len(upstreamMessages))
 				for i, message := range upstreamMessages {

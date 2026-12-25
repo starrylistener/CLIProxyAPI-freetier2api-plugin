@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -59,7 +60,7 @@ func RunChatCompletions(b *Bridge, payload []byte, w io.Writer) error {
 	var content strings.Builder
 	var toolCallBuf []interface{}
 	var inputTokens, outputTokens int
-	errCall := b.CallQoder(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
+	errCall := b.CallQoderWithOpts(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools, CallOpts{Effort: req.Effort}, func(d Delta) {
 		if d.InputTokens > 0 || d.OutputTokens > 0 {
 			inputTokens, outputTokens = d.InputTokens, d.OutputTokens
 		}
@@ -98,6 +99,10 @@ func RunChatCompletions(b *Bridge, payload []byte, w io.Writer) error {
 			"total_tokens":      inputTokens + outputTokens,
 		},
 	}
+	if req.Effort != "" {
+		// Confirm only what was forwarded. Never include private reasoning.
+		response["qoder_reasoning_effort"] = req.Effort
+	}
 	encoded, errMarshal := json.Marshal(response)
 	if errMarshal != nil {
 		return fmt.Errorf("encode chat response: %w", errMarshal)
@@ -127,7 +132,7 @@ func StreamChatCompletions(ctx context.Context, b *Bridge, payload []byte, emit 
 	// emitErr 记下客户端侧写失败：SSE 一旦写不出去（浏览器断开、上游连接
 	// 被掐），继续生成只会白烧额度，必须停下来并把错误交给调用方。
 	var emitErr error
-	errCall := b.CallQoder(ctx, InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
+	errCall := b.CallQoderWithOpts(ctx, InferAgent(req.Model), messages, req.Model, req.Tools, CallOpts{Effort: req.Effort}, func(d Delta) {
 		if emitErr != nil {
 			return
 		}
@@ -175,6 +180,9 @@ func StreamChatCompletions(ctx context.Context, b *Bridge, payload []byte, emit 
 		finishReason = "tool_calls"
 	}
 	done := MakeChatChunk(reqID, created, req.Model)
+	if req.Effort != "" {
+		done["qoder_reasoning_effort"] = req.Effort
+	}
 	choices, _ := done["choices"].([]interface{})
 	if len(choices) > 0 {
 		entry, _ := choices[0].(map[string]interface{})
@@ -293,11 +301,31 @@ func cloneToolCall(src map[string]interface{}) map[string]interface{} {
 // chatRequest 是一次对话请求的关键字段。
 type chatRequest struct {
 	Model     string
+	Effort    string
 	Stream    bool
 	Messages  []interface{}
 	Tools     interface{}
 	ToolsUsed bool
 	Prompt    string
+}
+
+func requestedEffort(raw map[string]any) (string, error) {
+	value := raw["reasoning_effort"]
+	if value == nil {
+		if thinking, ok := raw["thinking"].(map[string]any); ok && thinking["type"] == "disabled" {
+			return "none", nil
+		}
+		return "", nil
+	}
+	effort, ok := value.(string)
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if ok && (effort == "auto" || effort == "default") {
+		return "", nil
+	}
+	if !ok || (effort != "none" && !slices.Contains(effortNames, effort)) {
+		return "", core.NewPluginError("invalid_request", "invalid Qoder reasoning_effort", http.StatusBadRequest)
+	}
+	return effort, nil
 }
 
 // decodeChatRequest 解析请求体。
@@ -309,7 +337,12 @@ func decodeChatRequest(payload []byte) (chatRequest, error) {
 	messages, _ := raw["messages"].([]interface{})
 	tools := raw["tools"]
 	stream, _ := raw["stream"].(bool)
+	effort, err := requestedEffort(raw)
+	if err != nil {
+		return chatRequest{}, err
+	}
 	return chatRequest{
+		Effort:    effort,
 		Model:     StrValDefault(raw, "model", "auto"),
 		Stream:    stream,
 		Messages:  messages,
@@ -1485,21 +1518,23 @@ type Bridge struct {
 	templateBase map[string]interface{}
 	// models 是所属 adapter 实例的模型索引：把对外 slug 还原成上游 key。
 	// 为 nil 时（仅测试可构造）退回内置映射表。
-	models *modelIndex
+	models  *modelIndex
+	efforts effortDirectory
 	// chatStreamURL 测试注入用：非空时覆盖 region 对应的上游 chat 流地址
 	chatStreamURL string
 }
 
 // Model 是返回给前端的精简模型条目（仅保留下拉选择必要字段）
 type Model struct {
-	Key             string `json:"key"`
-	DisplayName     string `json:"display_name"`
-	Enable          bool   `json:"enable"`
-	IsDefault       bool   `json:"is_default"`
-	IsReasoning     bool   `json:"is_reasoning,omitempty"`
-	ContextWindow   int    `json:"context_window,omitempty"`
-	MaxOutputTokens int    `json:"max_output_tokens,omitempty"`
-	MaxInputTokens  int    `json:"max_input_tokens,omitempty"`
+	Efforts         []string `json:"efforts,omitempty"`
+	Key             string   `json:"key"`
+	DisplayName     string   `json:"display_name"`
+	Enable          bool     `json:"enable"`
+	IsDefault       bool     `json:"is_default"`
+	IsReasoning     bool     `json:"is_reasoning,omitempty"`
+	ContextWindow   int      `json:"context_window,omitempty"`
+	MaxOutputTokens int      `json:"max_output_tokens,omitempty"`
+	MaxInputTokens  int      `json:"max_input_tokens,omitempty"`
 	// PriceFactor 是上游计费倍率；用指针区分「没给」与「显式 0」（限免）。
 	PriceFactor *float64 `json:"price_factor,omitempty"`
 }
@@ -1603,6 +1638,7 @@ func (b *Bridge) ListAvailableModels(ctx context.Context) ([]Model, error) {
 	if len(models) == 0 {
 		return nil, fmt.Errorf("%s -> empty model list, keys=%v", modelListURL, keys)
 	}
+	b.efforts.replace(models)
 	return models, nil
 }
 
@@ -1628,6 +1664,7 @@ func extractModels(rawList []interface{}) []Model {
 		}
 		enable, _ := m["enable"].(bool)
 		model := Model{
+			Efforts:        thinkingLevels(m),
 			Key:            StrVal(m, "key"),
 			DisplayName:    StrVal(m, "display_name"),
 			Enable:         enable,
@@ -1688,8 +1725,9 @@ func DeepCopyMap(m map[string]interface{}) map[string]interface{} {
 
 // CallOpts 控制单次 CallQoder 的可选行为。
 type CallOpts struct {
-	IsReasoning bool // 是否启用推理模式（对应上游 model_config.is_reasoning）
-	MaxTokens   int  // 客户端请求的 max_tokens，0 表示使用模板默认值
+	Effort      string // Omit parameters.reasoning_effort unless explicitly requested.
+	IsReasoning bool   // 是否启用推理模式（对应上游 model_config.is_reasoning）
+	MaxTokens   int    // 客户端请求的 max_tokens，0 表示使用模板默认值
 }
 
 func (b *Bridge) CallQoder(ctx context.Context, agent string, messages []interface{}, model string, tools interface{}, onDelta func(Delta)) error {
@@ -1731,7 +1769,16 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 	// 内部 model.key（dmodel）。上游对未知 key 会走兜底返回内容但不计 quota，
 	// 所以这一步失败即等于「请求成功、dashboard 无用量」。
 	originalModel := model
-	model = b.resolveModel(agent, model)
+	if opts.Effort != "" {
+		selected, err := b.effortModel(ctx, model, opts.Effort)
+		if err != nil {
+			return err
+		}
+		model = selected.Key
+		opts.IsReasoning = selected.IsReasoning
+	} else {
+		model = b.resolveModel(agent, model)
+	}
 	if model != originalModel {
 		logger.Debug("模型映射 %s/%s → %s", agent, originalModel, model)
 	}
@@ -1752,6 +1799,13 @@ func (b *Bridge) CallQoderWithOpts(ctx context.Context, agent string, messages [
 		}
 	}
 
+	if opts.Effort != "" {
+		parameters, ok := body["parameters"].(map[string]any)
+		if !ok || parameters == nil {
+			return fmt.Errorf("invalid Qoder parameters template")
+		}
+		parameters["reasoning_effort"] = opts.Effort
+	}
 	if opts.MaxTokens > 0 {
 		if params, ok := body["parameters"].(map[string]interface{}); ok {
 			params["max_tokens"] = opts.MaxTokens

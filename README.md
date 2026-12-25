@@ -104,6 +104,10 @@ CPA 所在机器需能通过 HTTPS 访问实例的登录域名、`实例名-open
 
 ### 2. 调用 API
 
+Qoder 的 Chat Completions 请求可选填 `reasoning_effort`。省略时保留原有行为。插件按当前凭证的 `thinking_config` 核对可用档位，把合法值写入上游的 `parameters.reasoning_effort`。只有目录允许关闭思考时才接受 `none`。不支持的档位会报错，不会自动改档重试。
+
+在支持扩展模型目录的 CPA 上，可查询 `GET /v1/models?client_version=1.4.7`。模型说明中的 `reasoning_effort=…` 列出插件读到的可用值。只看 CPA 的通用档位列表可能误判。成功请求的 JSON 响应或流式结束帧中，`qoder_reasoning_effort` 表示插件转发的值，模型实际消耗的推理量由上游决定。
+
 账号添加后即可通过 CLIProxyAPI 标准接口调用。模型对外 ID 固定为 `<供应商前缀>-<上游模型名>`，前缀写死不可配置，例如 `qodercn-GLM-5.3`、`workbuddyglobal-deepseek-v4.1-flash`，完整清单用 `GET /v1/models` 取：
 
 ```bash

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -496,7 +497,8 @@ func (v *adapter) modelsToPluginAPI(models []Model) []pluginapi.ModelInfo {
 			ContextLength:      int64(model.ContextWindow),
 			MaxOutputTokens:    int64(model.MaxOutputTokens),
 			SupportsTools:      true,
-			CanDisableThinking: !model.IsReasoning,
+			Efforts:            model.Efforts,
+			CanDisableThinking: slices.Contains(model.Efforts, "none"),
 		}, true
 	})
 	return registered
@@ -520,6 +522,11 @@ func describeModel(model Model) string {
 	}
 	if model.PriceFactor != nil {
 		description += fmt.Sprintf("，计费倍率 x%.2f", *model.PriceFactor)
+	}
+	if len(model.Efforts) > 0 {
+		// CPA 的兼容目录会给没有档位的模型填入通用列表。
+		// 额外标出上游明确声明的档位，方便调用方区分。
+		description += " · reasoning_effort=" + strings.Join(model.Efforts, ",")
 	}
 	return description
 }
